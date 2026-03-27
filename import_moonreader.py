@@ -5,6 +5,7 @@ Import Moon+ Reader highlights into Calibre as inline viewer annotations.
 Usage (via calibre-debug):
     calibre-debug -e import_moonreader.py -- --mrexpt highlights.mrexpt --library ~/Calibre\ Library --title "Book Title"
     calibre-debug -e import_moonreader.py -- --mrexpt-dir ~/exports/ --library ~/Calibre\ Library
+    calibre-debug -e import_moonreader.py -- --mrstd backup.mrstd --library ~/Calibre\ Library
 """
 
 import argparse
@@ -12,8 +13,11 @@ import glob
 import json
 import os
 import re
+import sqlite3
 import sys
+import tempfile
 import uuid
+import zipfile
 from bisect import bisect_right
 from collections import namedtuple
 from datetime import datetime, timezone
@@ -112,6 +116,82 @@ def get_book_title_from_mrexpt(filepath):
         if len(lines) >= 2:
             return lines[1].strip()
     return None
+
+
+# ---------------------------------------------------------------------------
+# .mrstd parser (full Moon+ Reader backup)
+# ---------------------------------------------------------------------------
+
+def _find_db_tag_number(names_list_text):
+    """
+    Parse the _names.list manifest to find the tag number for mrbooks.db.
+
+    The manifest is a line-per-entry file. Tag numbers are assigned sequentially
+    starting at 1, matching the order of entries.
+    """
+    for i, line in enumerate(names_list_text.strip().splitlines(), start=1):
+        if line.strip().endswith('mrbooks.db'):
+            return i
+    return None
+
+
+def parse_mrstd(filepath):
+    """
+    Parse a .mrstd backup file and extract all highlights.
+
+    A .mrstd file is a zip archive containing Moon+ Reader's internal data.
+    Highlights are stored in mrbooks.db (SQLite), identified via _names.list.
+
+    Returns:
+        dict[str, list[Highlight]]: highlights grouped by book title.
+    """
+    with zipfile.ZipFile(filepath, 'r') as zf:
+        # Read the manifest to find which tag number is mrbooks.db
+        names_list = zf.read('com.flyersoft.moonreader/_names.list').decode('utf-8')
+        tag_num = _find_db_tag_number(names_list)
+        if tag_num is None:
+            print('  Error: mrbooks.db not found in .mrstd manifest.', file=sys.stderr)
+            return {}
+
+        # Extract the SQLite DB to a temp file (sqlite3 needs a real file path)
+        db_bytes = zf.read(f'com.flyersoft.moonreader/{tag_num}.tag')
+
+    with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as tmp:
+        tmp.write(db_bytes)
+        tmp_path = tmp.name
+
+    try:
+        conn = sqlite3.connect(tmp_path)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.execute(
+            'SELECT _id, book, filename, lastChapter, lastSplitIndex, '
+            'lastPosition, highlightLength, highlightColor, time, '
+            'note, original '
+            'FROM notes '
+            'WHERE highlightLength > 0 AND original IS NOT NULL AND original != ""'
+        )
+
+        highlights_by_book = {}
+        for row in cursor:
+            h = Highlight(
+                id=str(row['_id']),
+                book_title=row['book'],
+                filepath=row['filename'],
+                spine_index=row['lastChapter'] or 0,
+                byte_offset=row['lastPosition'] or 0,
+                text_length=row['highlightLength'] or 0,
+                color_int=row['highlightColor'] or 0,
+                timestamp_ms=row['time'] or 0,
+                note=row['note'] or '',
+                text=row['original'],
+            )
+            highlights_by_book.setdefault(h.book_title, []).append(h)
+
+        conn.close()
+    finally:
+        os.unlink(tmp_path)
+
+    return highlights_by_book
 
 
 # ---------------------------------------------------------------------------
@@ -608,8 +688,13 @@ def build_annotation(matched_highlight, toc_map=None):
     h = matched_highlight.highlight
     ts = datetime.fromtimestamp(h.timestamp_ms / 1000, tz=timezone.utc).isoformat()
 
+    # Deterministic UUID so re-imports upsert instead of duplicate.
+    # Based on the highlight's identity: book, position, and text.
+    stable_key = f'{h.book_title}:{h.spine_index}:{h.byte_offset}:{h.text}'
+    annot_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, stable_key))
+
     annot = {
-        'uuid': str(uuid.uuid4()),
+        'uuid': annot_uuid,
         'type': 'highlight',
         'timestamp': ts,
         'start_cfi': matched_highlight.start_cfi,
@@ -753,6 +838,97 @@ def process_single_mrexpt(mrexpt_path, db, title_override=None):
     return True
 
 
+def process_mrstd(mrstd_path, db, dry_run=False):
+    """Process a .mrstd backup file and import all highlights into Calibre."""
+    print(f'\nParsing .mrstd backup: {mrstd_path}')
+
+    highlights_by_book = parse_mrstd(mrstd_path)
+    if not highlights_by_book:
+        print('  No highlights found in backup.', file=sys.stderr)
+        return
+
+    total_highlights = sum(len(hs) for hs in highlights_by_book.values())
+    print(f'  Found {total_highlights} highlight(s) across {len(highlights_by_book)} book(s)')
+
+    success_count = 0
+    fail_count = 0
+    not_found_books = []
+
+    for book_title, highlights in sorted(highlights_by_book.items()):
+        print(f'\n--- {book_title} ({len(highlights)} highlights) ---')
+
+        if dry_run:
+            # Show colour distribution
+            colours = {}
+            for h in highlights:
+                style = moonreader_color_to_calibre(h.color_int)
+                c = style.get('which') or style.get('friendly_name', 'unknown')
+                colours[c] = colours.get(c, 0) + 1
+            print(f'  [DRY RUN] Colours: {colours}')
+            if highlights:
+                print(f'  First: "{highlights[0].text[:60]}..."')
+                print(f'  Last:  "{highlights[-1].text[:60]}..."')
+            success_count += 1
+            continue
+
+        # Find in Calibre library
+        matches = find_book_in_library(db, book_title)
+
+        if not matches:
+            # Try with just the first part of the title (before subtitle separators)
+            short_title = re.split(r'[:\-\–\—]', book_title)[0].strip()
+            if short_title != book_title:
+                print(f'  No match for full title, trying: "{short_title}"')
+                matches = find_book_in_library(db, short_title)
+
+        if not matches:
+            not_found_books.append(book_title)
+            print(f'  Book not found in Calibre library — skipping.', file=sys.stderr)
+            fail_count += 1
+            continue
+
+        if len(matches) > 1:
+            print(f'  Multiple matches, using first:', file=sys.stderr)
+            for book_id, title, formats in matches:
+                print(f'    [{book_id}] {title} ({", ".join(formats or [])})', file=sys.stderr)
+
+        book_id, matched_title, formats = matches[0]
+        print(f'  Matched to: [{book_id}] {matched_title}')
+
+        epub_path = get_epub_path(db, book_id)
+        if not epub_path:
+            print(f'  No EPUB format available — skipping.', file=sys.stderr)
+            fail_count += 1
+            continue
+
+        try:
+            matched, toc_map = match_highlights_to_epub(highlights, epub_path)
+            print(f'  Matched {len(matched)}/{len(highlights)} highlights to EPUB positions')
+
+            if not matched:
+                print('  No highlights could be matched — skipping.', file=sys.stderr)
+                fail_count += 1
+                continue
+
+            annotations = [build_annotation(m, toc_map) for m in matched]
+            inject_annotations(db, book_id, annotations)
+            success_count += 1
+        except Exception as e:
+            print(f'  Error: {e}', file=sys.stderr)
+            import traceback
+            traceback.print_exc()
+            fail_count += 1
+
+    if not_found_books:
+        print(f'\nBooks not found in library ({len(not_found_books)}):',
+              file=sys.stderr)
+        for title in not_found_books:
+            print(f'  - {title}', file=sys.stderr)
+
+    print(f'\nDone. {success_count} succeeded, {fail_count} failed '
+          f'(out of {len(highlights_by_book)} books).')
+
+
 def main():
     parser = argparse.ArgumentParser(
         description='Import Moon+ Reader highlights into Calibre as inline annotations.'
@@ -761,6 +937,8 @@ def main():
                         help='Path to a single .mrexpt file')
     parser.add_argument('--mrexpt-dir', type=str,
                         help='Path to directory containing .mrexpt files (sync all)')
+    parser.add_argument('--mrstd', type=str,
+                        help='Path to a .mrstd full backup file (imports all books)')
     parser.add_argument('--library', type=str, required=True,
                         help='Path to Calibre library directory')
     parser.add_argument('--title', type=str,
@@ -775,11 +953,11 @@ def main():
     global VERBOSE
     VERBOSE = args.verbose
 
-    if not args.mrexpt and not args.mrexpt_dir:
-        parser.error('Either --mrexpt or --mrexpt-dir is required')
-
-    if args.mrexpt and args.mrexpt_dir:
-        parser.error('Use either --mrexpt or --mrexpt-dir, not both')
+    sources = sum(1 for x in [args.mrexpt, args.mrexpt_dir, args.mrstd] if x)
+    if sources == 0:
+        parser.error('One of --mrexpt, --mrexpt-dir, or --mrstd is required')
+    if sources > 1:
+        parser.error('Use only one of --mrexpt, --mrexpt-dir, or --mrstd')
 
     # Open Calibre library
     library_path = os.path.expanduser(args.library)
@@ -789,6 +967,11 @@ def main():
 
     print(f'Opening Calibre library: {library_path}')
     db = libdb(library_path).new_api
+
+    # Process based on input mode
+    if args.mrstd:
+        process_mrstd(args.mrstd, db, dry_run=args.dry_run)
+        return
 
     # Collect .mrexpt files
     if args.mrexpt:
